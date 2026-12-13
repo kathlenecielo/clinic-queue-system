@@ -13,7 +13,7 @@ $host = '127.0.0.1';
 $port = '5432';
 $dbname = 'clinic_queue_db';
 $username = 'app_user';
-$password = 'loki'; // Keep your actual PostgreSQL password here.
+$password = '???'; // Keep your actual PostgreSQL password here.
 
 try {
     $pdo = new PDO(
