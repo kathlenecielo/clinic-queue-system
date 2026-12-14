@@ -8,6 +8,12 @@ requireRole(['admin']);
 
 $user = currentUser();
 
+/*
+|--------------------------------------------------------------------------
+| DATE FILTER
+|--------------------------------------------------------------------------
+*/
+
 $today = date('Y-m-d');
 $defaultStart = date('Y-m-d', strtotime('-6 days'));
 
@@ -17,261 +23,234 @@ $endDate = $_GET['end_date'] ?? $today;
 $datePattern = '/^\d{4}-\d{2}-\d{2}$/';
 
 if (
+    !is_string($startDate) ||
+    !is_string($endDate) ||
     !preg_match($datePattern, $startDate) ||
     !preg_match($datePattern, $endDate) ||
     strtotime($startDate) === false ||
     strtotime($endDate) === false ||
+    date('Y-m-d', strtotime($startDate)) !== $startDate ||
+    date('Y-m-d', strtotime($endDate)) !== $endDate ||
     $startDate > $endDate
 ) {
     $startDate = $defaultStart;
     $endDate = $today;
 }
 
+/*
+|--------------------------------------------------------------------------
+| LIMIT REPORT RANGE TO 90 DAYS
+|--------------------------------------------------------------------------
+*/
+
 if ((strtotime($endDate) - strtotime($startDate)) / 86400 > 90) {
-    $startDate = date('Y-m-d', strtotime($endDate . ' -90 days'));
+    $startDate = date(
+        'Y-m-d',
+        strtotime($endDate . ' -90 days')
+    );
 }
 
-$startDateTime = $startDate . ' 00:00:00';
-$endDateTime = date('Y-m-d', strtotime($endDate . ' +1 day')) . ' 00:00:00';
-
-function reportCount(PDO $pdo, string $sql, array $params = []): int
-{
-    $stmt = $pdo->prepare($sql);
-    $stmt->execute($params);
-    return (int) $stmt->fetchColumn();
-}
+/*
+|--------------------------------------------------------------------------
+| FORMAT REPORT NUMBERS
+|--------------------------------------------------------------------------
+*/
 
 function reportNumber($value): string
 {
     return number_format((int) $value);
 }
 
+/*
+|--------------------------------------------------------------------------
+| DEFAULT REPORT DATA
+|--------------------------------------------------------------------------
+*/
+
+$totalPatients = 0;
+$registeredPatients = 0;
+$totalQueue = 0;
+$totalConsultations = 0;
+
+$statusCounts = [
+    'Waiting' => 0,
+    'Called' => 0,
+    'In Consultation' => 0,
+    'Completed' => 0,
+    'Cancelled' => 0,
+    'No Show' => 0
+];
+
+$priorityCounts = [
+    'Emergency' => 0,
+    'Urgent' => 0,
+    'Semi-Urgent' => 0,
+    'Non-Urgent' => 0
+];
+
+$dailyPatients = [];
+$dailyQueue = [];
+$recentQueue = [];
+
+$patientLabels = [];
+$patientData = [];
+
+$queueLabels = [];
+$queueData = [];
+
+/*
+|--------------------------------------------------------------------------
+| RETRIEVE REPORT DATA THROUGH POSTGRESQL FUNCTION
+|--------------------------------------------------------------------------
+*/
+
 try {
-    // Overall patient count
-    $totalPatients = reportCount(
-        $pdo,
-        "SELECT COUNT(*) FROM patients"
-    );
 
-    // New patient registrations
-    $registeredPatients = reportCount(
-        $pdo,
-        "SELECT COUNT(*)
-         FROM patients
-         WHERE created_at >= :start_date
-         AND created_at < :end_date",
-        [
-            ':start_date' => $startDateTime,
-            ':end_date' => $endDateTime
-        ]
-    );
+    $stmt = $pdo->prepare("
+    SELECT public.fn_get_report_analytics(
+        CAST(:start_date AS date),
+        CAST(:end_date AS date)
+    ) AS report_data
+");
 
-    // Queue entries
-    $totalQueue = reportCount(
-        $pdo,
-        "SELECT COUNT(*)
-         FROM queue_entries
-         WHERE queue_date BETWEEN :start_date AND :end_date",
-        [
-            ':start_date' => $startDate,
-            ':end_date' => $endDate
-        ]
-    );
-
-    // Consultations
-    $totalConsultations = reportCount(
-        $pdo,
-        "SELECT COUNT(*)
-         FROM consultations
-         WHERE consultation_date >= :start_date
-         AND consultation_date < :end_date",
-        [
-            ':start_date' => $startDateTime,
-            ':end_date' => $endDateTime
-        ]
-    );
-
-    // Queue status breakdown
-    $statusStmt = $pdo->prepare(
-        "SELECT
-            COALESCE(queue_status, 'Unknown') AS status,
-            COUNT(*) AS total
-         FROM queue_entries
-         WHERE queue_date BETWEEN :start_date AND :end_date
-         GROUP BY queue_status
-         ORDER BY
-            CASE COALESCE(queue_status, 'Unknown')
-                WHEN 'Waiting' THEN 1
-                WHEN 'Called' THEN 2
-                WHEN 'In Consultation' THEN 3
-                WHEN 'Completed' THEN 4
-                WHEN 'Cancelled' THEN 5
-                WHEN 'No Show' THEN 6
-                ELSE 7
-            END"
-    );
-
-    $statusStmt->execute([
-        ':start_date' => $startDate,
-        ':end_date' => $endDate
+    $stmt->execute([
+        'start_date' => $startDate,
+        'end_date' => $endDate
     ]);
 
-    $statusRows = $statusStmt->fetchAll();
+    $reportJson = $stmt->fetchColumn();
 
-    $statusCounts = [
-        'Waiting' => 0,
-        'Called' => 0,
-        'In Consultation' => 0,
-        'Completed' => 0,
-        'Cancelled' => 0,
-        'No Show' => 0
-    ];
+    if (!is_string($reportJson)) {
+        throw new RuntimeException(
+            'The report function returned an invalid result.'
+        );
+    }
 
-    foreach ($statusRows as $row) {
-        $status = (string) $row['status'];
+    $reportData = json_decode(
+        $reportJson,
+        true,
+        512,
+        JSON_THROW_ON_ERROR
+    );
+
+    /*
+    |--------------------------------------------------------------------------
+    | SUMMARY STATISTICS
+    |--------------------------------------------------------------------------
+    */
+
+    $totalPatients = (int) ($reportData['total_patients'] ?? 0);
+    $registeredPatients = (int) ($reportData['registered_patients'] ?? 0);
+    $totalQueue = (int) ($reportData['total_queue'] ?? 0);
+    $totalConsultations = (int) ($reportData['total_consultations'] ?? 0);
+
+    /*
+    |--------------------------------------------------------------------------
+    | QUEUE STATUS BREAKDOWN
+    |--------------------------------------------------------------------------
+    */
+
+    foreach (($reportData['status_rows'] ?? []) as $row) {
+
+        $status = (string) ($row['status'] ?? 'Unknown');
 
         if (array_key_exists($status, $statusCounts)) {
-            $statusCounts[$status] = (int) $row['total'];
+            $statusCounts[$status] = (int) ($row['total'] ?? 0);
         }
     }
 
-    // Triage priority breakdown
-    $priorityStmt = $pdo->prepare(
-        "SELECT priority_level, COUNT(*) AS total
-         FROM triage_assessments
-         WHERE assessed_at >= :start_date
-         AND assessed_at < :end_date
-         GROUP BY priority_level
-         ORDER BY
-            CASE priority_level
-                WHEN 'Emergency' THEN 1
-                WHEN 'Urgent' THEN 2
-                WHEN 'Semi-Urgent' THEN 3
-                WHEN 'Non-Urgent' THEN 4
-                ELSE 5
-            END"
-    );
+    /*
+    |--------------------------------------------------------------------------
+    | TRIAGE PRIORITY BREAKDOWN
+    |--------------------------------------------------------------------------
+    */
 
-    $priorityStmt->execute([
-        ':start_date' => $startDateTime,
-        ':end_date' => $endDateTime
-    ]);
+    foreach (($reportData['priority_rows'] ?? []) as $row) {
 
-    $priorityRows = $priorityStmt->fetchAll();
-
-    $priorityCounts = [
-        'Emergency' => 0,
-        'Urgent' => 0,
-        'Semi-Urgent' => 0,
-        'Non-Urgent' => 0
-    ];
-
-    foreach ($priorityRows as $row) {
-        $priority = (string) $row['priority_level'];
+        $priority = (string) ($row['priority_level'] ?? '');
 
         if (array_key_exists($priority, $priorityCounts)) {
-            $priorityCounts[$priority] = (int) $row['total'];
+            $priorityCounts[$priority] = (int) ($row['total'] ?? 0);
         }
     }
 
-    // Daily patient registrations
-    $dailyPatientsStmt = $pdo->prepare(
-        "SELECT
-            dates.report_date,
-            COUNT(p.patient_id) AS total
-         FROM generate_series(
-            CAST(:start_date AS date),
-            CAST(:end_date AS date),
-            INTERVAL '1 day'
-         ) AS dates(report_date)
-         LEFT JOIN patients p
-            ON DATE(p.created_at) = dates.report_date
-         GROUP BY dates.report_date
-         ORDER BY dates.report_date"
-    );
+    /*
+    |--------------------------------------------------------------------------
+    | DAILY PATIENT REGISTRATIONS
+    |--------------------------------------------------------------------------
+    */
 
-    $dailyPatientsStmt->execute([
-        ':start_date' => $startDate,
-        ':end_date' => $endDate
-    ]);
-
-    $dailyPatients = $dailyPatientsStmt->fetchAll();
-
-    // Daily queue volume
-    $dailyQueueStmt = $pdo->prepare(
-        "SELECT
-            dates.report_date,
-            COUNT(q.queue_id) AS total
-         FROM generate_series(
-            CAST(:start_date AS date),
-            CAST(:end_date AS date),
-            INTERVAL '1 day'
-         ) AS dates(report_date)
-         LEFT JOIN queue_entries q
-            ON q.queue_date = dates.report_date
-         GROUP BY dates.report_date
-         ORDER BY dates.report_date"
-    );
-
-    $dailyQueueStmt->execute([
-        ':start_date' => $startDate,
-        ':end_date' => $endDate
-    ]);
-
-    $dailyQueue = $dailyQueueStmt->fetchAll();
-
-    // Recent queue activity
-    $recentStmt = $pdo->prepare(
-        "SELECT
-            q.queue_number,
-            q.queue_date,
-            q.priority_level,
-            q.queue_status,
-            q.arrival_time,
-            p.patient_code,
-            p.first_name,
-            p.last_name
-         FROM queue_entries q
-         INNER JOIN patients p
-            ON p.patient_id = q.patient_id
-         WHERE q.queue_date BETWEEN :start_date AND :end_date
-         ORDER BY q.queue_date DESC, q.arrival_time DESC
-         LIMIT 10"
-    );
-
-    $recentStmt->execute([
-        ':start_date' => $startDate,
-        ':end_date' => $endDate
-    ]);
-
-    $recentQueue = $recentStmt->fetchAll();
-
-    // Chart data
-    $patientLabels = [];
-    $patientData = [];
+    $dailyPatients = $reportData['daily_patients'] ?? [];
 
     foreach ($dailyPatients as $row) {
-        $patientLabels[] = date('M d', strtotime($row['report_date']));
-        $patientData[] = (int) $row['total'];
+
+        $reportDate = $row['report_date'] ?? null;
+
+        $patientLabels[] = $reportDate
+            ? date('M d', strtotime($reportDate))
+            : '';
+
+        $patientData[] = (int) ($row['total'] ?? 0);
     }
 
-    $queueLabels = [];
-    $queueData = [];
+    /*
+    |--------------------------------------------------------------------------
+    | DAILY QUEUE VOLUME
+    |--------------------------------------------------------------------------
+    */
+
+    $dailyQueue = $reportData['daily_queue'] ?? [];
 
     foreach ($dailyQueue as $row) {
-        $queueLabels[] = date('M d', strtotime($row['report_date']));
-        $queueData[] = (int) $row['total'];
+
+        $reportDate = $row['report_date'] ?? null;
+
+        $queueLabels[] = $reportDate
+            ? date('M d', strtotime($reportDate))
+            : '';
+
+        $queueData[] = (int) ($row['total'] ?? 0);
     }
 
-} catch (PDOException $e) {
-    error_log('ClinicQ reports error: ' . $e->getMessage());
+    /*
+    |--------------------------------------------------------------------------
+    | RECENT QUEUE ACTIVITY
+    |--------------------------------------------------------------------------
+    */
+
+    $recentQueue = $reportData['recent_queue'] ?? [];
+
+} catch (Throwable $e) {
+
+    error_log(
+        'ClinicQ reports error: ' . $e->getMessage()
+    );
+
     http_response_code(500);
-    exit('Unable to load reports. Please check the database connection and try again.');
+
+    exit(
+        'Unable to load reports. Please check the database connection and try again.'
+    );
 }
 
-$patientLabelsJson = json_encode($patientLabels);
+/*
+|--------------------------------------------------------------------------
+| CHART DATA
+|--------------------------------------------------------------------------
+*/
+
+$patientLabelsJson = json_encode(
+    $patientLabels,
+    JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP
+);
+
 $patientDataJson = json_encode($patientData);
-$queueLabelsJson = json_encode($queueLabels);
+
+$queueLabelsJson = json_encode(
+    $queueLabels,
+    JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP
+);
+
 $queueDataJson = json_encode($queueData);
 
 $statusLabelsJson = json_encode(array_keys($statusCounts));
@@ -279,6 +258,12 @@ $statusDataJson = json_encode(array_values($statusCounts));
 
 $priorityLabelsJson = json_encode(array_keys($priorityCounts));
 $priorityDataJson = json_encode(array_values($priorityCounts));
+
+/*
+|--------------------------------------------------------------------------
+| STATUS AND PRIORITY CSS CLASSES
+|--------------------------------------------------------------------------
+*/
 
 $statusClasses = [
     'Waiting' => 'dot-waiting',
@@ -302,14 +287,18 @@ $priorityClasses = [
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
     <title>Reports & Analytics | ClinicQ</title>
 
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
 
     <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
+
     <link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css" rel="stylesheet">
+
     <link rel="stylesheet" href="../assets/css/style.css">
 
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
@@ -326,10 +315,7 @@ $priorityClasses = [
             font-family: 'Inter', sans-serif;
         }
 
-        button,
-        input,
-        select,
-        textarea {
+        button, input, select, textarea {
             font-family: inherit;
         }
 
@@ -414,7 +400,7 @@ $priorityClasses = [
         .page-heading h2 {
             font-size: 25px;
             font-weight: 750;
-            letter-spacing: -0.7px;
+            letter-spacing: -.7px;
             margin: 0 0 5px;
             color: #263b50;
         }
@@ -454,7 +440,7 @@ $priorityClasses = [
             border: 1px solid #e3eaf1;
             border-radius: 13px;
             margin-bottom: 22px;
-            box-shadow: 0 3px 12px rgba(38, 59, 80, 0.025);
+            box-shadow: 0 3px 12px rgba(38,59,80,.025);
         }
 
         .filter-title {
@@ -495,7 +481,7 @@ $priorityClasses = [
 
         .date-filter input:focus {
             border-color: #7da3c4;
-            box-shadow: 0 0 0 3px rgba(86, 133, 174, .12);
+            box-shadow: 0 0 0 3px rgba(86,133,174,.12);
         }
 
         .btn-filter {
@@ -541,13 +527,13 @@ $priorityClasses = [
             border-radius: 13px;
             padding: 19px 20px;
             min-width: 0;
-            box-shadow: 0 3px 12px rgba(38, 59, 80, 0.025);
+            box-shadow: 0 3px 12px rgba(38,59,80,.025);
             transition: transform .2s, box-shadow .2s;
         }
 
         .stat-card:hover {
             transform: translateY(-2px);
-            box-shadow: 0 7px 18px rgba(38, 59, 80, 0.06);
+            box-shadow: 0 7px 18px rgba(38,59,80,.06);
         }
 
         .stat-top {
@@ -616,7 +602,7 @@ $priorityClasses = [
             padding: 21px;
             margin-bottom: 20px;
             min-width: 0;
-            box-shadow: 0 3px 12px rgba(38, 59, 80, 0.025);
+            box-shadow: 0 3px 12px rgba(38,59,80,.025);
         }
 
         .section-heading {
@@ -912,6 +898,7 @@ $priorityClasses = [
         <div class="page-container">
 
             <!-- PAGE HEADING -->
+
             <div class="page-heading">
                 <div class="heading-left">
                     <div class="heading-icon">
@@ -931,7 +918,9 @@ $priorityClasses = [
             </div>
 
             <!-- DATE FILTER -->
+
             <form method="GET" class="date-filter">
+
                 <div class="filter-title">
                     <i class="bi bi-calendar3"></i>
                     Report Date Range
@@ -939,6 +928,7 @@ $priorityClasses = [
 
                 <div>
                     <label for="start_date">Start Date</label>
+
                     <input
                         type="date"
                         id="start_date"
@@ -951,6 +941,7 @@ $priorityClasses = [
 
                 <div>
                     <label for="end_date">End Date</label>
+
                     <input
                         type="date"
                         id="end_date"
@@ -971,14 +962,17 @@ $priorityClasses = [
                     <i class="bi bi-arrow-counterclockwise me-1"></i>
                     Reset
                 </a>
+
             </form>
 
             <!-- SUMMARY CARDS -->
+
             <div class="stats-grid">
 
                 <div class="stat-card">
                     <div class="stat-top">
                         <span class="stat-label">TOTAL PATIENTS</span>
+
                         <div class="stat-icon">
                             <i class="bi bi-people"></i>
                         </div>
@@ -994,6 +988,7 @@ $priorityClasses = [
                 <div class="stat-card">
                     <div class="stat-top">
                         <span class="stat-label">NEW REGISTRATIONS</span>
+
                         <div class="stat-icon">
                             <i class="bi bi-person-plus"></i>
                         </div>
@@ -1009,6 +1004,7 @@ $priorityClasses = [
                 <div class="stat-card">
                     <div class="stat-top">
                         <span class="stat-label">TOTAL QUEUE ENTRIES</span>
+
                         <div class="stat-icon">
                             <i class="bi bi-list-ol"></i>
                         </div>
@@ -1024,6 +1020,7 @@ $priorityClasses = [
                 <div class="stat-card">
                     <div class="stat-top">
                         <span class="stat-label">CONSULTATIONS</span>
+
                         <div class="stat-icon">
                             <i class="bi bi-clipboard2-pulse"></i>
                         </div>
@@ -1039,15 +1036,22 @@ $priorityClasses = [
             </div>
 
             <!-- DAILY ACTIVITY CHARTS -->
+
             <div class="charts-grid">
 
                 <div class="section-card">
                     <div class="section-heading">
                         <div>
                             <h5>Daily Patient Registrations</h5>
-                            <div class="section-subtitle">Patient registration activity per day</div>
+                            <div class="section-subtitle">
+                                Patient registration activity per day
+                            </div>
                         </div>
-                        <span><i class="bi bi-graph-up me-1"></i>Trend</span>
+
+                        <span>
+                            <i class="bi bi-graph-up me-1"></i>
+                            Trend
+                        </span>
                     </div>
 
                     <div class="chart-wrap">
@@ -1059,9 +1063,15 @@ $priorityClasses = [
                     <div class="section-heading">
                         <div>
                             <h5>Daily Queue Volume</h5>
-                            <div class="section-subtitle">Queue entries recorded per day</div>
+                            <div class="section-subtitle">
+                                Queue entries recorded per day
+                            </div>
                         </div>
-                        <span><i class="bi bi-bar-chart me-1"></i>Volume</span>
+
+                        <span>
+                            <i class="bi bi-bar-chart me-1"></i>
+                            Volume
+                        </span>
                     </div>
 
                     <div class="chart-wrap">
@@ -1072,19 +1082,27 @@ $priorityClasses = [
             </div>
 
             <!-- BREAKDOWNS -->
+
             <div class="breakdown-grid">
 
                 <div class="section-card">
                     <div class="section-heading">
                         <div>
                             <h5>Queue Status Breakdown</h5>
-                            <div class="section-subtitle">Distribution of queue entries</div>
+                            <div class="section-subtitle">
+                                Distribution of queue entries
+                            </div>
                         </div>
-                        <span><i class="bi bi-list-check"></i></span>
+
+                        <span>
+                            <i class="bi bi-list-check"></i>
+                        </span>
                     </div>
 
                     <?php foreach ($statusCounts as $status => $count): ?>
+
                         <div class="breakdown-item">
+
                             <div class="breakdown-name">
                                 <span class="dot <?= e($statusClasses[$status] ?? '') ?>"></span>
                                 <?= e($status) ?>
@@ -1093,21 +1111,31 @@ $priorityClasses = [
                             <span class="breakdown-value">
                                 <?= reportNumber($count) ?>
                             </span>
+
                         </div>
+
                     <?php endforeach; ?>
+
                 </div>
 
                 <div class="section-card">
                     <div class="section-heading">
                         <div>
                             <h5>Triage Priority Breakdown</h5>
-                            <div class="section-subtitle">Distribution of patient priority levels</div>
+                            <div class="section-subtitle">
+                                Distribution of patient priority levels
+                            </div>
                         </div>
-                        <span><i class="bi bi-heart-pulse"></i></span>
+
+                        <span>
+                            <i class="bi bi-heart-pulse"></i>
+                        </span>
                     </div>
 
                     <?php foreach ($priorityCounts as $priority => $count): ?>
+
                         <div class="breakdown-item">
+
                             <div class="breakdown-name">
                                 <span class="dot <?= e($priorityClasses[$priority] ?? '') ?>"></span>
                                 <?= e($priority) ?>
@@ -1116,18 +1144,26 @@ $priorityClasses = [
                             <span class="breakdown-value">
                                 <?= reportNumber($count) ?>
                             </span>
+
                         </div>
+
                     <?php endforeach; ?>
+
                 </div>
 
             </div>
 
             <!-- RECENT QUEUE ACTIVITY -->
+
             <div class="section-card">
+
                 <div class="section-heading">
                     <div>
                         <h5>Recent Queue Activity</h5>
-                        <div class="section-subtitle">Latest 10 queue entries within the selected date range</div>
+
+                        <div class="section-subtitle">
+                            Latest 10 queue entries within the selected date range
+                        </div>
                     </div>
 
                     <span>
@@ -1137,7 +1173,9 @@ $priorityClasses = [
                 </div>
 
                 <div class="table-responsive">
+
                     <table class="table">
+
                         <thead>
                             <tr>
                                 <th>Queue No.</th>
@@ -1151,7 +1189,9 @@ $priorityClasses = [
                         </thead>
 
                         <tbody>
+
                         <?php if (empty($recentQueue)): ?>
+
                             <tr>
                                 <td colspan="7">
                                     <div class="empty-state">
@@ -1160,9 +1200,11 @@ $priorityClasses = [
                                     </div>
                                 </td>
                             </tr>
+
                         <?php else: ?>
 
                             <?php foreach ($recentQueue as $record): ?>
+
                                 <?php
                                 $queueStatus = (string) ($record['queue_status'] ?? 'Unknown');
                                 $priorityLevel = (string) ($record['priority_level'] ?? '');
@@ -1174,23 +1216,33 @@ $priorityClasses = [
                                 $priorityClass = 'priority-' . strtolower(
                                     str_replace(' ', '-', $priorityLevel)
                                 );
+
+                                $queueDate = $record['queue_date'] ?? null;
+                                $arrivalTime = $record['arrival_time'] ?? null;
                                 ?>
 
                                 <tr>
+
                                     <td class="queue-number">
-                                        <?= e($record['queue_number']) ?>
+                                        <?= e($record['queue_number'] ?? '') ?>
                                     </td>
 
                                     <td class="patient-name">
-                                        <?= e($record['first_name'] . ' ' . $record['last_name']) ?>
+                                        <?= e(
+                                            ($record['first_name'] ?? '') . ' ' .
+                                            ($record['last_name'] ?? '')
+                                        ) ?>
                                     </td>
 
                                     <td class="patient-code">
-                                        <?= e($record['patient_code']) ?>
+                                        <?= e($record['patient_code'] ?? '') ?>
                                     </td>
 
                                     <td>
-                                        <?= e(date('M d, Y', strtotime($record['queue_date']))) ?>
+                                        <?= $queueDate
+                                            ? e(date('M d, Y', strtotime($queueDate)))
+                                            : '—'
+                                        ?>
                                     </td>
 
                                     <td>
@@ -1206,18 +1258,24 @@ $priorityClasses = [
                                     </td>
 
                                     <td>
-                                        <?= $record['arrival_time']
-                                            ? e(date('h:i A', strtotime($record['arrival_time'])))
+                                        <?= $arrivalTime
+                                            ? e(date('h:i A', strtotime($arrivalTime)))
                                             : '—'
                                         ?>
                                     </td>
+
                                 </tr>
+
                             <?php endforeach; ?>
 
                         <?php endif; ?>
+
                         </tbody>
+
                     </table>
+
                 </div>
+
             </div>
 
             <div class="report-footer">
@@ -1226,6 +1284,7 @@ $priorityClasses = [
 
         </div>
     </main>
+
 </div>
 
 <script>
@@ -1237,54 +1296,67 @@ const chartFont = {
 const commonOptions = {
     responsive: true,
     maintainAspectRatio: false,
+
     interaction: {
         intersect: false,
         mode: 'index'
     },
+
     plugins: {
         legend: {
             display: false
         },
+
         tooltip: {
             backgroundColor: '#263b50',
+
             titleFont: {
                 family: 'Inter',
                 size: 11,
                 weight: '600'
             },
+
             bodyFont: {
                 family: 'Inter',
                 size: 11
             },
+
             padding: 10,
             cornerRadius: 7
         }
     },
+
     scales: {
         y: {
             beginAtZero: true,
+
             ticks: {
                 precision: 0,
                 font: chartFont,
                 color: '#8493a3',
                 padding: 8
             },
+
             grid: {
                 color: '#edf1f5',
                 drawBorder: false
             },
+
             border: {
                 display: false
             }
         },
+
         x: {
             ticks: {
                 font: chartFont,
                 color: '#8493a3'
             },
+
             grid: {
                 display: false
             },
+
             border: {
                 display: false
             }
@@ -1293,10 +1365,13 @@ const commonOptions = {
 };
 
 // PATIENT REGISTRATION CHART
+
 new Chart(document.getElementById('patientChart'), {
     type: 'line',
+
     data: {
         labels: <?= $patientLabelsJson ?>,
+
         datasets: [{
             label: 'Patients',
             data: <?= $patientDataJson ?>,
@@ -1312,14 +1387,18 @@ new Chart(document.getElementById('patientChart'), {
             pointBorderWidth: 2
         }]
     },
+
     options: commonOptions
 });
 
 // QUEUE VOLUME CHART
+
 new Chart(document.getElementById('queueChart'), {
     type: 'bar',
+
     data: {
         labels: <?= $queueLabelsJson ?>,
+
         datasets: [{
             label: 'Queue Entries',
             data: <?= $queueDataJson ?>,
@@ -1329,6 +1408,7 @@ new Chart(document.getElementById('queueChart'), {
             maxBarThickness: 35
         }]
     },
+
     options: commonOptions
 });
 </script>

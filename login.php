@@ -52,22 +52,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
             try {
 
+                /*
+                |--------------------------------------------------------------------------
+                | RETRIEVE USER THROUGH DATABASE FUNCTION
+                |--------------------------------------------------------------------------
+                */
+
                 $stmt = $pdo->prepare("
-                    SELECT
-                        u.user_id,
-                        u.full_name,
-                        u.username,
-                        u.password_hash,
-                        u.is_active,
-                        r.role_name
-                    FROM users u
-                    JOIN roles r
-                        ON r.role_id = u.role_id
-                    WHERE u.username = ?
-                    LIMIT 1
+                    SELECT *
+                    FROM public.fn_get_user_for_login(:username)
                 ");
 
-                $stmt->execute([$username]);
+                $stmt->execute([
+                    'username' => $username
+                ]);
 
                 $user = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -80,6 +78,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $isActive = false;
 
                 if ($user) {
+
                     $activeValue = $user['is_active'];
 
                     $isActive = in_array(
@@ -145,20 +144,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
                         /*
                         |--------------------------------------------------------------------------
-                        | UPDATE LAST LOGIN
+                        | UPDATE LAST LOGIN THROUGH DATABASE FUNCTION
                         |--------------------------------------------------------------------------
                         */
 
                         try {
 
                             $update = $pdo->prepare("
-                                UPDATE users
-                                SET last_login = CURRENT_TIMESTAMP
-                                WHERE user_id = ?
+                                SELECT public.fn_update_last_login(
+                                    CAST(:user_id AS integer)
+                                )
                             ");
 
                             $update->execute([
-                                $user['user_id']
+                                'user_id' => $user['user_id']
                             ]);
 
                         } catch (PDOException $e) {
@@ -171,30 +170,30 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
                         /*
                         |--------------------------------------------------------------------------
-                        | RECORD LOGIN ACTIVITY
+                        | RECORD LOGIN ACTIVITY THROUGH DATABASE FUNCTION
                         |--------------------------------------------------------------------------
                         */
 
                         try {
 
                             $log = $pdo->prepare("
-                                INSERT INTO audit_logs (
-                                    user_id,
-                                    action,
-                                    description,
-                                    ip_address
-                                )
-                                VALUES (
-                                    ?,
-                                    'LOGIN',
-                                    'User logged in',
-                                    ?
+                                SELECT public.fn_log_user_activity(
+                                    CAST(:user_id AS integer),
+                                    CAST(:action AS varchar),
+                                    CAST(:table_name AS varchar),
+                                    CAST(:record_id AS integer),
+                                    CAST(:description AS text),
+                                    CAST(:ip_address AS varchar)
                                 )
                             ");
 
                             $log->execute([
-                                $user['user_id'],
-                                $_SERVER['REMOTE_ADDR'] ?? null
+                                'user_id' => $user['user_id'],
+                                'action' => 'LOGIN',
+                                'table_name' => null,
+                                'record_id' => null,
+                                'description' => 'User logged in',
+                                'ip_address' => $_SERVER['REMOTE_ADDR'] ?? null
                             ]);
 
                         } catch (PDOException $e) {

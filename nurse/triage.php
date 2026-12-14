@@ -132,6 +132,7 @@ $calculateAge = static function (?string $birthDate): ?int {
         }
 
         return $date->diff($today)->y;
+
     } catch (Throwable $e) {
         return null;
     }
@@ -141,12 +142,17 @@ $calculateAge = static function (?string $birthDate): ?int {
 |--------------------------------------------------------------------------
 | SAVE TRIAGE ASSESSMENT
 |--------------------------------------------------------------------------
+| The INSERT and audit logging are handled by:
+| public.fn_create_triage_assessment()
+|--------------------------------------------------------------------------
 */
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
     if (!verifyCsrf()) {
+
         $errors[] = 'Your session has expired. Please refresh the page and try again.';
+
     } else {
 
         $patientId = filter_var(
@@ -230,16 +236,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $errors[] = 'Blood pressure entry is too long.';
         }
 
-        if (strlen($triageNotes) > 5000) {
-            $errors[] = 'Triage notes must not exceed 5,000 characters.';
-        }
-
-        /*
-        |--------------------------------------------------------------------------
-        | BLOOD PRESSURE FORMAT
-        |--------------------------------------------------------------------------
-        */
-
         if (
             $bloodPressure !== ''
             && !preg_match('/^\d{1,3}\s*\/\s*\d{1,3}$/', $bloodPressure)
@@ -247,78 +243,45 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $errors[] = 'Enter blood pressure in the format 120/80.';
         }
 
-        /*
-        |--------------------------------------------------------------------------
-        | VERIFY PATIENT
-        |--------------------------------------------------------------------------
-        */
-
-        if (!$errors) {
-            $patientCheck = $pdo->prepare("
-                SELECT patient_id
-                FROM patients
-                WHERE patient_id = :patient_id
-            ");
-
-            $patientCheck->execute([
-                ':patient_id' => $patientId
-            ]);
-
-            if (!$patientCheck->fetch(PDO::FETCH_ASSOC)) {
-                $errors[] = 'The selected patient does not exist.';
-            }
+        if (strlen($triageNotes) > 5000) {
+            $errors[] = 'Triage notes must not exceed 5,000 characters.';
         }
 
         /*
         |--------------------------------------------------------------------------
-        | INSERT ASSESSMENT
+        | SAVE THROUGH POSTGRESQL FUNCTION
         |--------------------------------------------------------------------------
         */
 
         if (!$errors) {
+
             try {
-                $pdo->beginTransaction();
 
                 $insert = $pdo->prepare("
-                    INSERT INTO triage_assessments (
-                        patient_id,
-                        assessed_by,
-                        chief_complaint,
-                        symptoms,
-                        temperature,
-                        blood_pressure,
-                        heart_rate,
-                        respiratory_rate,
-                        oxygen_saturation,
-                        weight,
-                        priority_level,
-                        triage_notes,
-                        assessment_status,
-                        assessed_at
-                    ) VALUES (
-                        :patient_id,
-                        :assessed_by,
-                        :chief_complaint,
-                        :symptoms,
-                        :temperature,
-                        :blood_pressure,
-                        :heart_rate,
-                        :respiratory_rate,
-                        :oxygen_saturation,
-                        :weight,
-                        :priority_level,
-                        :triage_notes,
-                        'Completed',
-                        CURRENT_TIMESTAMP
+                    SELECT public.fn_create_triage_assessment(
+                        CAST(:patient_id AS integer),
+                        CAST(:assessed_by AS integer),
+                        CAST(:chief_complaint AS text),
+                        CAST(:symptoms AS text),
+                        CAST(:temperature AS numeric),
+                        CAST(:blood_pressure AS character varying),
+                        CAST(:heart_rate AS integer),
+                        CAST(:respiratory_rate AS integer),
+                        CAST(:oxygen_saturation AS numeric),
+                        CAST(:weight AS numeric),
+                        CAST(:priority_level AS character varying),
+                        CAST(:triage_notes AS text),
+                        CAST(:ip_address AS character varying)
                     )
-                    RETURNING triage_id
                 ");
 
                 $insert->execute([
-                    ':patient_id' => $patientId,
-                    ':assessed_by' => $user['user_id'],
+                    ':patient_id' => (int) $patientId,
+                    ':assessed_by' => (int) $user['user_id'],
                     ':chief_complaint' => $chiefComplaint,
-                    ':symptoms' => $symptoms !== '' ? $symptoms : null,
+                    ':symptoms' => $symptoms !== ''
+                        ? $symptoms
+                        : null,
                     ':temperature' => $temperature,
                     ':blood_pressure' => $bloodPressure !== ''
                         ? $bloodPressure
@@ -334,59 +297,28 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     ':priority_level' => $priorityLevel,
                     ':triage_notes' => $triageNotes !== ''
                         ? $triageNotes
-                        : null
+                        : null,
+                    ':ip_address' => $_SERVER['REMOTE_ADDR'] ?? null
                 ]);
 
                 $triageId = $insert->fetchColumn();
 
-                /*
-                |--------------------------------------------------------------------------
-                | AUDIT LOG
-                |--------------------------------------------------------------------------
-                */
-
-                $audit = $pdo->prepare("
-                    INSERT INTO audit_logs (
-                        user_id,
-                        action,
-                        table_name,
-                        record_id,
-                        description,
-                        ip_address
-                    ) VALUES (
-                        :user_id,
-                        'CREATE',
-                        'triage_assessments',
-                        :record_id,
-                        :description,
-                        :ip_address
-                    )
-                ");
-
-                $audit->execute([
-                    ':user_id' => $user['user_id'],
-                    ':record_id' => $triageId,
-                    ':description' => 'Created triage assessment for patient ID '
-                        . $patientId
-                        . ' with priority '
-                        . $priorityLevel,
-                    ':ip_address' => $_SERVER['REMOTE_ADDR'] ?? null
-                ]);
-
-                $pdo->commit();
+                if (!$triageId) {
+                    throw new RuntimeException(
+                        'The triage assessment function did not return an ID.'
+                    );
+                }
 
                 header('Location: triage.php?saved=1');
                 exit;
 
             } catch (Throwable $e) {
 
-                if ($pdo->inTransaction()) {
-                    $pdo->rollBack();
-                }
+                error_log(
+                    'ClinicQ triage function error: ' . $e->getMessage()
+                );
 
-                error_log('ClinicQ triage error: ' . $e->getMessage());
-
-                $errors[] = 'Unable to save the assessment. Please try again.';
+                $errors[] = 'Unable to save the assessment. Please check the information and try again.';
             }
         }
     }
@@ -405,6 +337,8 @@ if (isset($_GET['saved']) && $_GET['saved'] === '1') {
 /*
 |--------------------------------------------------------------------------
 | REGISTERED PATIENTS
+|--------------------------------------------------------------------------
+| TODO: Replace with a PostgreSQL getter function.
 |--------------------------------------------------------------------------
 */
 
@@ -426,6 +360,8 @@ $patients = $patientsStatement->fetchAll(PDO::FETCH_ASSOC);
 /*
 |--------------------------------------------------------------------------
 | TODAY'S TRIAGE STATISTICS
+|--------------------------------------------------------------------------
+| TODO: Replace with a PostgreSQL getter function.
 |--------------------------------------------------------------------------
 */
 
@@ -461,6 +397,8 @@ $stats = array_merge(
 /*
 |--------------------------------------------------------------------------
 | RECENT ASSESSMENTS
+|--------------------------------------------------------------------------
+| TODO: Replace with a PostgreSQL getter function.
 |--------------------------------------------------------------------------
 */
 
@@ -553,7 +491,7 @@ $recentAssessments = $recentStatement->fetchAll(PDO::FETCH_ASSOC);
             background: var(--clinicq-bg);
             color: var(--clinicq-text);
             font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
-            font-size: 15px;
+            font-size: 16px;
         }
 
         button,
@@ -565,7 +503,7 @@ $recentAssessments = $recentStatement->fetchAll(PDO::FETCH_ASSOC);
 
         .app-layout {
             display: grid !important;
-            grid-template-columns: 255px minmax(0, 1fr) !important;
+            grid-template-columns: 270px minmax(0, 1fr) !important;
             align-items: start;
             width: 100%;
             min-height: 100vh;
@@ -582,9 +520,9 @@ $recentAssessments = $recentStatement->fetchAll(PDO::FETCH_ASSOC);
             top: 0 !important;
             float: none !important;
             transform: none !important;
-            width: 255px !important;
-            min-width: 255px !important;
-            max-width: 255px !important;
+            width: 270px !important;
+            min-width: 270px !important;
+            max-width: 270px !important;
             height: 100vh;
             min-height: 100vh;
             margin: 0 !important;
@@ -616,20 +554,20 @@ $recentAssessments = $recentStatement->fetchAll(PDO::FETCH_ASSOC);
 
         .page-heading h2 {
             color: var(--clinicq-navy);
-            font-size: 26px;
+            font-size: 28px;
             font-weight: 700;
             margin: 0 0 6px;
         }
 
         .page-heading p {
             color: var(--clinicq-muted);
-            font-size: 14px;
+            font-size: 16px;
             margin: 0;
         }
 
         .today-date {
             color: #536b80;
-            font-size: 13px;
+            font-size: 14px;
             background: #fff;
             border: 1px solid var(--clinicq-border);
             border-radius: 9px;
@@ -652,7 +590,7 @@ $recentAssessments = $recentStatement->fetchAll(PDO::FETCH_ASSOC);
 
         .accessibility-label {
             color: var(--clinicq-navy);
-            font-size: 13px;
+            font-size: 15px;
             font-weight: 700;
             margin-right: 5px;
         }
@@ -662,13 +600,13 @@ $recentAssessments = $recentStatement->fetchAll(PDO::FETCH_ASSOC);
             align-items: center;
             justify-content: center;
             gap: 7px;
-            min-height: 40px;
-            padding: 8px 12px;
+            min-height: 44px;
+            padding: 9px 13px;
             color: #405970;
             background: #fff;
             border: 1px solid #d6e0e9;
             border-radius: 8px;
-            font-size: 12px;
+            font-size: 14px;
             font-weight: 600;
             cursor: pointer;
         }
@@ -678,6 +616,11 @@ $recentAssessments = $recentStatement->fetchAll(PDO::FETCH_ASSOC);
             color: var(--clinicq-navy);
             background: var(--clinicq-blue-light);
             border-color: #8eacc6;
+        }
+
+        .accessibility-button:disabled {
+            opacity: .6;
+            cursor: not-allowed;
         }
 
         .accessibility-button:focus-visible,
@@ -706,7 +649,7 @@ $recentAssessments = $recentStatement->fetchAll(PDO::FETCH_ASSOC);
 
         .stat-card {
             height: 100%;
-            padding: 17px;
+            padding: 19px;
             background: #fff;
             border: 1px solid var(--clinicq-border);
             border-radius: 12px;
@@ -715,14 +658,14 @@ $recentAssessments = $recentStatement->fetchAll(PDO::FETCH_ASSOC);
 
         .stat-label {
             color: var(--clinicq-muted);
-            font-size: 12px;
+            font-size: 14px;
             font-weight: 600;
             margin-bottom: 7px;
         }
 
         .stat-value {
             color: var(--clinicq-navy);
-            font-size: 27px;
+            font-size: 29px;
             line-height: 1.2;
             font-weight: 700;
         }
@@ -731,12 +674,12 @@ $recentAssessments = $recentStatement->fetchAll(PDO::FETCH_ASSOC);
             display: flex;
             align-items: center;
             justify-content: center;
-            width: 42px;
-            height: 42px;
+            width: 46px;
+            height: 46px;
             border-radius: 10px;
             background: var(--clinicq-blue-light);
             color: var(--clinicq-blue);
-            font-size: 19px;
+            font-size: 21px;
             flex-shrink: 0;
         }
 
@@ -763,7 +706,7 @@ $recentAssessments = $recentStatement->fetchAll(PDO::FETCH_ASSOC);
         /* CONTENT CARDS */
 
         .content-card {
-            padding: 23px;
+            padding: 25px;
             margin-bottom: 20px;
             background: #fff;
             border: 1px solid var(--clinicq-border);
@@ -776,19 +719,19 @@ $recentAssessments = $recentStatement->fetchAll(PDO::FETCH_ASSOC);
             align-items: center;
             gap: 10px;
             color: var(--clinicq-navy);
-            font-size: 16px;
+            font-size: 18px;
             font-weight: 700;
             margin-bottom: 6px;
         }
 
         .section-heading i {
             color: var(--clinicq-blue);
-            font-size: 18px;
+            font-size: 20px;
         }
 
         .section-subtitle {
             color: var(--clinicq-muted);
-            font-size: 13px;
+            font-size: 15px;
             line-height: 1.6;
             margin-bottom: 20px;
         }
@@ -798,37 +741,38 @@ $recentAssessments = $recentStatement->fetchAll(PDO::FETCH_ASSOC);
             align-items: center;
             gap: 9px;
             color: var(--clinicq-navy);
-            font-size: 15px;
+            font-size: 17px;
             font-weight: 700;
             margin-bottom: 16px;
         }
 
         .form-section-title i {
             color: var(--clinicq-blue);
-            font-size: 17px;
+            font-size: 19px;
         }
 
         .form-label {
             display: block;
             color: #40576d;
-            font-size: 14px;
+            font-size: 16px;
             font-weight: 600;
             margin-bottom: 8px;
         }
 
         .form-control,
         .form-select {
-            min-height: 47px;
-            padding: 10px 13px;
+            min-height: 50px;
+            padding: 11px 14px;
             color: var(--clinicq-text);
             background-color: #fff;
             border: 1px solid #d3dee8;
             border-radius: 8px;
-            font-size: 14px;
+            font-size: 16px;
         }
 
         .form-control::placeholder {
-            color: #7b8b9a;
+            color: #718396;
+            opacity: 1;
         }
 
         .form-control:focus,
@@ -838,21 +782,21 @@ $recentAssessments = $recentStatement->fetchAll(PDO::FETCH_ASSOC);
         }
 
         textarea.form-control {
-            min-height: 100px;
+            min-height: 110px;
             resize: vertical;
         }
 
         .form-hint {
             color: var(--clinicq-muted);
-            font-size: 12px;
+            font-size: 14px;
             line-height: 1.5;
-            margin-top: 6px;
+            margin-top: 7px;
         }
 
         .section-divider {
             border: 0;
             border-top: 1px solid #e9eef3;
-            margin: 25px 0;
+            margin: 27px 0;
         }
 
         .assessed-by-field {
@@ -866,14 +810,13 @@ $recentAssessments = $recentStatement->fetchAll(PDO::FETCH_ASSOC);
             display: flex;
             align-items: center;
             gap: 11px;
-            min-height: 58px;
+            min-height: 62px;
             height: 100%;
-            padding: 12px;
+            padding: 13px;
             background: #fff;
             border: 1px solid var(--clinicq-border);
             border-radius: 9px;
             cursor: pointer;
-            transition: background .15s ease, border-color .15s ease;
         }
 
         .priority-option:hover {
@@ -888,15 +831,15 @@ $recentAssessments = $recentStatement->fetchAll(PDO::FETCH_ASSOC);
         }
 
         .priority-option input {
-            width: 18px;
-            height: 18px;
+            width: 20px;
+            height: 20px;
             accent-color: var(--clinicq-blue);
             flex-shrink: 0;
         }
 
         .priority-option-text {
             color: #40576d;
-            font-size: 13px;
+            font-size: 15px;
             font-weight: 600;
         }
 
@@ -904,9 +847,9 @@ $recentAssessments = $recentStatement->fetchAll(PDO::FETCH_ASSOC);
             display: inline-flex;
             align-items: center;
             justify-content: center;
-            padding: 6px 10px;
+            padding: 7px 11px;
             border-radius: 20px;
-            font-size: 11px;
+            font-size: 13px;
             font-weight: 700;
             white-space: nowrap;
         }
@@ -940,18 +883,18 @@ $recentAssessments = $recentStatement->fetchAll(PDO::FETCH_ASSOC);
             display: flex;
             align-items: flex-start;
             gap: 10px;
-            padding: 13px 15px;
+            padding: 15px;
             color: #435d73;
             background: #f2f7fb;
             border: 1px solid #dce8f1;
             border-radius: 9px;
-            font-size: 13px;
-            line-height: 1.6;
+            font-size: 15px;
+            line-height: 1.7;
         }
 
         .priority-guidance i {
             color: var(--clinicq-blue);
-            font-size: 17px;
+            font-size: 19px;
             margin-top: 1px;
         }
 
@@ -963,10 +906,10 @@ $recentAssessments = $recentStatement->fetchAll(PDO::FETCH_ASSOC);
             align-items: center;
             justify-content: center;
             gap: 8px;
-            min-height: 46px;
-            padding: 10px 17px;
+            min-height: 48px;
+            padding: 11px 18px;
             border-radius: 8px;
-            font-size: 14px;
+            font-size: 15px;
             font-weight: 600;
             text-decoration: none;
             cursor: pointer;
@@ -1010,22 +953,22 @@ $recentAssessments = $recentStatement->fetchAll(PDO::FETCH_ASSOC);
         .table {
             width: 100%;
             margin-bottom: 0;
-            font-size: 13px;
+            font-size: 15px;
             vertical-align: middle;
         }
 
         .table thead th {
-            padding: 13px 12px;
+            padding: 14px 12px;
             color: #52677b;
             background: #f5f8fb;
             border-bottom: 1px solid var(--clinicq-border);
-            font-size: 12px;
+            font-size: 14px;
             font-weight: 700;
             white-space: nowrap;
         }
 
         .table tbody td {
-            padding: 14px 12px;
+            padding: 15px 12px;
             color: #40576d;
             border-color: #e9eef3;
         }
@@ -1041,22 +984,22 @@ $recentAssessments = $recentStatement->fetchAll(PDO::FETCH_ASSOC);
         .patient-name {
             color: var(--clinicq-navy);
             font-weight: 600;
-            font-size: 13px;
+            font-size: 15px;
         }
 
         .patient-code {
             color: #687d91;
-            font-size: 12px;
+            font-size: 13px;
             margin-top: 4px;
         }
 
         .assessment-status {
             display: inline-block;
-            padding: 6px 10px;
+            padding: 7px 11px;
             color: #326c45;
             background: #eaf5ee;
             border-radius: 20px;
-            font-size: 11px;
+            font-size: 13px;
             font-weight: 700;
             white-space: nowrap;
         }
@@ -1070,22 +1013,22 @@ $recentAssessments = $recentStatement->fetchAll(PDO::FETCH_ASSOC);
         .empty-state i {
             display: block;
             color: #91a5b7;
-            font-size: 32px;
+            font-size: 35px;
             margin-bottom: 12px;
         }
 
         .record-count {
-            padding: 7px 11px;
+            padding: 8px 12px;
             color: #52677b;
             background: #f0f4f8;
             border-radius: 20px;
-            font-size: 12px;
+            font-size: 14px;
             font-weight: 600;
         }
 
         .alert {
             border-radius: 9px;
-            font-size: 14px;
+            font-size: 15px;
             line-height: 1.6;
         }
 
@@ -1149,7 +1092,7 @@ $recentAssessments = $recentStatement->fetchAll(PDO::FETCH_ASSOC);
         }
 
         body.cq-large-text .page-heading h2 {
-            font-size: 30px;
+            font-size: 32px;
         }
 
         body.cq-large-text .page-heading p,
@@ -1160,30 +1103,30 @@ $recentAssessments = $recentStatement->fetchAll(PDO::FETCH_ASSOC);
         body.cq-large-text .table,
         body.cq-large-text .stat-label,
         body.cq-large-text .priority-guidance {
-            font-size: 16px;
+            font-size: 18px;
         }
 
         body.cq-large-text .form-control,
         body.cq-large-text .form-select {
-            min-height: 54px;
+            min-height: 56px;
         }
 
         body.cq-large-text textarea.form-control {
-            min-height: 120px;
+            min-height: 125px;
         }
 
         /* RESPONSIVE */
 
         @media (max-width: 1100px) {
             .app-layout {
-                grid-template-columns: 230px minmax(0, 1fr) !important;
+                grid-template-columns: 245px minmax(0, 1fr) !important;
             }
 
             .app-layout > aside.sidebar,
             .app-layout > .sidebar {
-                width: 230px !important;
-                min-width: 230px !important;
-                max-width: 230px !important;
+                width: 245px !important;
+                min-width: 245px !important;
+                max-width: 245px !important;
             }
 
             .app-layout > main.main-content {
@@ -1193,14 +1136,14 @@ $recentAssessments = $recentStatement->fetchAll(PDO::FETCH_ASSOC);
 
         @media (max-width: 768px) {
             .app-layout {
-                grid-template-columns: 65px minmax(0, 1fr) !important;
+                grid-template-columns: 220px minmax(0, 1fr) !important;
             }
 
             .app-layout > aside.sidebar,
             .app-layout > .sidebar {
-                width: 65px !important;
-                min-width: 65px !important;
-                max-width: 65px !important;
+                width: 220px !important;
+                min-width: 220px !important;
+                max-width: 220px !important;
             }
 
             .app-layout > main.main-content {
@@ -1208,19 +1151,19 @@ $recentAssessments = $recentStatement->fetchAll(PDO::FETCH_ASSOC);
             }
 
             .content-card {
-                padding: 17px;
+                padding: 18px;
             }
 
             .page-heading h2 {
-                font-size: 23px;
+                font-size: 25px;
             }
 
             .stat-card {
-                padding: 14px;
+                padding: 15px;
             }
 
             .stat-value {
-                font-size: 24px;
+                font-size: 25px;
             }
 
             .accessibility-label {
@@ -1229,22 +1172,42 @@ $recentAssessments = $recentStatement->fetchAll(PDO::FETCH_ASSOC);
         }
 
         @media (max-width: 480px) {
+            .app-layout {
+                grid-template-columns: 1fr !important;
+            }
+
+            .app-layout > aside.sidebar,
+            .app-layout > .sidebar {
+                position: relative !important;
+                width: 100% !important;
+                min-width: 0 !important;
+                max-width: none !important;
+                height: auto;
+                min-height: 0;
+            }
+
+            .app-layout > main.main-content {
+                grid-column: 1 !important;
+                grid-row: 2 !important;
+                padding: 16px 12px !important;
+            }
+
             .today-date {
                 display: none;
             }
 
             .content-card {
-                padding: 14px;
+                padding: 15px;
             }
 
             .stat-label {
-                font-size: 11px;
+                font-size: 13px;
             }
 
             .stat-icon {
-                width: 35px;
-                height: 35px;
-                font-size: 16px;
+                width: 37px;
+                height: 37px;
+                font-size: 17px;
             }
 
             .accessibility-button {
@@ -1999,6 +1962,7 @@ $recentAssessments = $recentStatement->fetchAll(PDO::FETCH_ASSOC);
     'use strict';
 
     function initClinicQAccessibility() {
+
         const voiceToggle = document.getElementById('voiceToggle');
         const voiceToggleText = document.getElementById('voiceToggleText');
         const decreaseText = document.getElementById('decreaseText');
@@ -2018,22 +1982,19 @@ $recentAssessments = $recentStatement->fetchAll(PDO::FETCH_ASSOC);
             !resetAccessibility ||
             !announcement
         ) {
-            console.error('ClinicQ accessibility controls could not be initialized.');
             return;
         }
 
         let voiceEnabled = false;
         let textScale = 0;
         let lastAnnouncement = '';
-        let speechAvailable =
+
+        const speechAvailable =
             'speechSynthesis' in window &&
             'SpeechSynthesisUtterance' in window;
 
-        const speechSynthesisEngine = speechAvailable
-            ? window.speechSynthesis
-            : null;
-
         function announce(message) {
+
             announcement.textContent = message;
             lastAnnouncement = message;
 
@@ -2042,21 +2003,25 @@ $recentAssessments = $recentStatement->fetchAll(PDO::FETCH_ASSOC);
             }
 
             try {
-                speechSynthesisEngine.cancel();
+
+                window.speechSynthesis.cancel();
 
                 const utterance = new SpeechSynthesisUtterance(message);
+
                 utterance.lang = 'en-US';
                 utterance.rate = 0.9;
                 utterance.pitch = 1;
                 utterance.volume = 1;
 
-                speechSynthesisEngine.speak(utterance);
+                window.speechSynthesis.speak(utterance);
+
             } catch (error) {
                 console.error('ClinicQ voice guidance error:', error);
             }
         }
 
         function getFieldLabel(element) {
+
             if (!element) {
                 return '';
             }
@@ -2090,6 +2055,7 @@ $recentAssessments = $recentStatement->fetchAll(PDO::FETCH_ASSOC);
         }
 
         function getFieldAnnouncement(element) {
+
             const label = getFieldLabel(element);
 
             if (!label) {
@@ -2099,7 +2065,10 @@ $recentAssessments = $recentStatement->fetchAll(PDO::FETCH_ASSOC);
             const type = (element.type || '').toLowerCase();
 
             if (type === 'checkbox' || type === 'radio') {
-                const state = element.checked ? 'selected' : 'not selected';
+                const state = element.checked
+                    ? 'selected'
+                    : 'not selected';
+
                 return label + '. ' + state + '.';
             }
 
@@ -2111,9 +2080,17 @@ $recentAssessments = $recentStatement->fetchAll(PDO::FETCH_ASSOC);
         }
 
         voiceToggle.addEventListener('click', function () {
+
             if (!speechAvailable) {
-                announce('Voice guidance is not supported by this browser.');
+
                 voiceToggle.disabled = true;
+
+                voiceToggleText.textContent =
+                    'Voice Guidance Unavailable';
+
+                announcement.textContent =
+                    'Voice guidance is not supported by this browser.';
+
                 return;
             }
 
@@ -2129,16 +2106,21 @@ $recentAssessments = $recentStatement->fetchAll(PDO::FETCH_ASSOC);
                 : 'Voice Guidance: Off';
 
             if (voiceEnabled) {
+
                 announce(
                     'Voice guidance is now on. Focus on a form field to hear its label.'
                 );
+
             } else {
-                speechSynthesisEngine.cancel();
+
+                window.speechSynthesis.cancel();
+
                 announcement.textContent = 'Voice guidance is off.';
             }
         });
 
         document.addEventListener('focusin', function (event) {
+
             if (!voiceEnabled) {
                 return;
             }
@@ -2173,6 +2155,7 @@ $recentAssessments = $recentStatement->fetchAll(PDO::FETCH_ASSOC);
         });
 
         increaseText.addEventListener('click', function () {
+
             textScale = Math.min(textScale + 1, 2);
 
             document.body.classList.toggle(
@@ -2188,6 +2171,7 @@ $recentAssessments = $recentStatement->fetchAll(PDO::FETCH_ASSOC);
         });
 
         decreaseText.addEventListener('click', function () {
+
             textScale = Math.max(textScale - 1, 0);
 
             document.body.classList.toggle(
@@ -2203,6 +2187,7 @@ $recentAssessments = $recentStatement->fetchAll(PDO::FETCH_ASSOC);
         });
 
         contrastToggle.addEventListener('click', function () {
+
             const enabled = document.body.classList.toggle(
                 'cq-high-contrast'
             );
@@ -2220,8 +2205,10 @@ $recentAssessments = $recentStatement->fetchAll(PDO::FETCH_ASSOC);
         });
 
         repeatSpeech.addEventListener('click', function () {
+
             if (!voiceEnabled) {
-                announce('Turn on voice guidance first.');
+                announcement.textContent =
+                    'Turn on voice guidance first.';
                 return;
             }
 
@@ -2231,6 +2218,7 @@ $recentAssessments = $recentStatement->fetchAll(PDO::FETCH_ASSOC);
         });
 
         resetAccessibility.addEventListener('click', function () {
+
             textScale = 0;
 
             document.body.classList.remove(
@@ -2238,27 +2226,41 @@ $recentAssessments = $recentStatement->fetchAll(PDO::FETCH_ASSOC);
                 'cq-high-contrast'
             );
 
-            contrastToggle.setAttribute('aria-pressed', 'false');
+            contrastToggle.setAttribute(
+                'aria-pressed',
+                'false'
+            );
 
-            announce('Accessibility display settings have been reset.');
+            announce(
+                'Accessibility display settings have been reset.'
+            );
         });
 
         if (!speechAvailable) {
+
             voiceToggle.disabled = true;
-            voiceToggleText.textContent = 'Voice Guidance Unavailable';
-            voiceToggle.title = 'Your browser does not support speech synthesis.';
+
+            voiceToggleText.textContent =
+                'Voice Guidance Unavailable';
+
+            voiceToggle.title =
+                'Your browser does not support speech synthesis.';
         }
     }
 
     if (document.readyState === 'loading') {
+
         document.addEventListener(
             'DOMContentLoaded',
             initClinicQAccessibility,
             { once: true }
         );
+
     } else {
+
         initClinicQAccessibility();
     }
+
 })();
 </script>
 

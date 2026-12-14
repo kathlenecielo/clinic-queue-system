@@ -54,7 +54,7 @@ function patientRecordDate($value, string $format = 'M d, Y'): string
     return date($format, strtotime((string)$value));
 }
 
-$search = trim($_GET['search'] ?? '');
+$search = trim((string)($_GET['search'] ?? ''));
 
 $selectedPatientId = filter_input(
     INPUT_GET,
@@ -84,73 +84,16 @@ try {
     |--------------------------------------------------------------------------
     */
 
-    $sql = "
-        SELECT
-            p.patient_id,
-            p.patient_code,
-            p.first_name,
-            p.middle_name,
-            p.last_name,
-            p.birth_date,
-            p.sex,
-            p.contact_number,
-            p.address,
-            p.created_at,
+    $patientStmt = $pdo->prepare("
+        SELECT *
+        FROM public.fn_get_patient_records(:search)
+    ");
 
-            latest_triage.priority_level AS latest_priority,
-            latest_triage.assessed_at AS latest_assessment,
+    $patientStmt->execute([
+        ':search' => $search !== '' ? $search : null
+    ]);
 
-            latest_queue.queue_number,
-            latest_queue.queue_status,
-            latest_queue.queue_date
-
-        FROM patients p
-
-        LEFT JOIN LATERAL (
-            SELECT
-                ta.priority_level,
-                ta.assessed_at
-            FROM triage_assessments ta
-            WHERE ta.patient_id = p.patient_id
-            ORDER BY ta.assessed_at DESC
-            LIMIT 1
-        ) latest_triage ON TRUE
-
-        LEFT JOIN LATERAL (
-            SELECT
-                qe.queue_number,
-                qe.queue_status,
-                qe.queue_date
-            FROM queue_entries qe
-            WHERE qe.patient_id = p.patient_id
-            ORDER BY qe.queue_date DESC, qe.queue_id DESC
-            LIMIT 1
-        ) latest_queue ON TRUE
-    ";
-
-    $params = [];
-
-    if ($search !== '') {
-        $sql .= "
-            WHERE
-                p.patient_code ILIKE :search
-                OR p.first_name ILIKE :search
-                OR p.middle_name ILIKE :search
-                OR p.last_name ILIKE :search
-                OR p.contact_number ILIKE :search
-        ";
-
-        $params[':search'] = '%' . $search . '%';
-    }
-
-    $sql .= "
-        ORDER BY p.created_at DESC
-        LIMIT 100
-    ";
-
-    $patientStmt = $pdo->prepare($sql);
-    $patientStmt->execute($params);
-    $patients = $patientStmt->fetchAll();
+    $patients = $patientStmt->fetchAll(PDO::FETCH_ASSOC);
 
     /*
     |--------------------------------------------------------------------------
@@ -158,89 +101,74 @@ try {
     |--------------------------------------------------------------------------
     */
 
-    if ($selectedPatientId) {
+    if ($selectedPatientId !== false && $selectedPatientId !== null) {
 
         $detailStmt = $pdo->prepare("
-            SELECT
-                p.*,
-                u.full_name AS registered_by
-            FROM patients p
-            LEFT JOIN users u
-                ON u.user_id = p.created_by
-            WHERE p.patient_id = :patient_id
-            LIMIT 1
+            SELECT *
+            FROM public.fn_get_patient_record_details(:patient_id)
         ");
 
         $detailStmt->execute([
             ':patient_id' => $selectedPatientId
         ]);
 
-        $selectedPatient = $detailStmt->fetch();
+        $selectedPatient = $detailStmt->fetch(PDO::FETCH_ASSOC);
 
         if ($selectedPatient) {
 
-            // TRIAGE HISTORY
+            /*
+            |--------------------------------------------------------------------------
+            | TRIAGE HISTORY
+            |--------------------------------------------------------------------------
+            */
 
             $triageStmt = $pdo->prepare("
-                SELECT
-                    ta.*,
-                    u.full_name AS nurse_name
-                FROM triage_assessments ta
-                INNER JOIN users u
-                    ON u.user_id = ta.assessed_by
-                WHERE ta.patient_id = :patient_id
-                ORDER BY ta.assessed_at DESC
-                LIMIT 10
+                SELECT *
+                FROM public.fn_get_patient_triage_history(:patient_id)
             ");
 
             $triageStmt->execute([
                 ':patient_id' => $selectedPatientId
             ]);
 
-            $triageHistory = $triageStmt->fetchAll();
+            $triageHistory = $triageStmt->fetchAll(PDO::FETCH_ASSOC);
 
-            // QUEUE HISTORY
+            /*
+            |--------------------------------------------------------------------------
+            | QUEUE HISTORY
+            |--------------------------------------------------------------------------
+            */
 
             $queueHistoryStmt = $pdo->prepare("
-                SELECT
-                    qe.*,
-                    u.full_name AS doctor_name
-                FROM queue_entries qe
-                LEFT JOIN users u
-                    ON u.user_id = qe.assigned_doctor
-                WHERE qe.patient_id = :patient_id
-                ORDER BY qe.queue_date DESC, qe.queue_id DESC
-                LIMIT 10
+                SELECT *
+                FROM public.fn_get_patient_queue_history(:patient_id)
             ");
 
             $queueHistoryStmt->execute([
                 ':patient_id' => $selectedPatientId
             ]);
 
-            $queueHistory = $queueHistoryStmt->fetchAll();
+            $queueHistory = $queueHistoryStmt->fetchAll(PDO::FETCH_ASSOC);
 
-            // CONSULTATION HISTORY
+            /*
+            |--------------------------------------------------------------------------
+            | CONSULTATION HISTORY
+            |--------------------------------------------------------------------------
+            */
 
             $consultationStmt = $pdo->prepare("
-                SELECT
-                    c.*,
-                    qe.queue_number,
-                    u.full_name AS doctor_name
-                FROM consultations c
-                INNER JOIN queue_entries qe
-                    ON qe.queue_id = c.queue_id
-                INNER JOIN users u
-                    ON u.user_id = c.doctor_id
-                WHERE c.patient_id = :patient_id
-                ORDER BY c.consultation_date DESC
-                LIMIT 10
+                SELECT *
+                FROM public.fn_get_patient_consultation_history(:patient_id)
             ");
 
             $consultationStmt->execute([
                 ':patient_id' => $selectedPatientId
             ]);
 
-            $consultationHistory = $consultationStmt->fetchAll();
+            $consultationHistory = $consultationStmt->fetchAll(PDO::FETCH_ASSOC);
+
+        } else {
+            $errorMessage = 'The selected patient record could not be found.';
         }
     }
 
@@ -251,25 +179,18 @@ try {
     */
 
     $statsStmt = $pdo->query("
-        SELECT
-            COUNT(*) AS total_patients,
-
-            COUNT(*) FILTER (
-                WHERE DATE(created_at) = CURRENT_DATE
-            ) AS registered_today,
-
-            COUNT(*) FILTER (
-                WHERE sex = 'Male'
-            ) AS male_patients,
-
-            COUNT(*) FILTER (
-                WHERE sex = 'Female'
-            ) AS female_patients
-
-        FROM patients
+        SELECT *
+        FROM public.fn_get_registration_stats()
     ");
 
-    $stats = $statsStmt->fetch();
+    $statsRow = $statsStmt->fetch(PDO::FETCH_ASSOC) ?: [];
+
+    $stats = [
+        'total_patients' => (int)($statsRow['total_patients'] ?? 0),
+        'registered_today' => (int)($statsRow['today_patients'] ?? 0),
+        'male_patients' => (int)($statsRow['male_patients'] ?? 0),
+        'female_patients' => (int)($statsRow['female_patients'] ?? 0)
+    ];
 
 } catch (Throwable $e) {
 
