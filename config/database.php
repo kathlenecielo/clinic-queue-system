@@ -9,13 +9,14 @@ declare(strict_types=1);
 
 date_default_timezone_set('Asia/Manila');
 
-$host = '127.0.0.1';
+$host = '100.84.247.69';
 $port = '5432';
 $dbname = 'clinic_queue_db';
-$username = 'app_user';
-$password = '???'; // Keep your actual PostgreSQL password here.
+$username = 'clinicq_app';
+$password = 'app';
 
 try {
+    // Establish database connection.
     $pdo = new PDO(
         "pgsql:host={$host};port={$port};dbname={$dbname}",
         $username,
@@ -27,8 +28,21 @@ try {
         ]
     );
 
-    // Synchronize PostgreSQL's session timezone with PHP.
+    // Synchronize PostgreSQL session timezone.
     $pdo->exec("SET TIME ZONE 'Asia/Manila'");
+
+    // Temporary connection diagnostic.
+    $check = $pdo->query("
+        SELECT
+            current_database() AS database_name,
+            current_user AS connected_user,
+            inet_server_addr() AS server_address,
+            inet_server_port() AS server_port
+    ")->fetch(PDO::FETCH_ASSOC);
+
+    error_log(
+        'ClinicQ actual DB connection: ' . json_encode($check)
+    );
 
 } catch (PDOException $e) {
     error_log('ClinicQ database error: ' . $e->getMessage());

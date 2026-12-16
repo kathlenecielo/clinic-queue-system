@@ -75,16 +75,76 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 |--------------------------------------------------------------------------
                 */
 
-                $isActive = false;
+                $activeValue = $user['is_active'] ?? false;
 
-                if ($user) {
+                $activeNormalized = is_string($activeValue)
+                    ? strtolower(trim($activeValue))
+                    : $activeValue;
 
-                    $activeValue = $user['is_active'];
+                $isActive = in_array(
+                    $activeNormalized,
+                    [true, 1, '1', 't', 'true', 'yes'],
+                    true
+                );
 
-                    $isActive = in_array(
-                        $activeValue,
-                        [true, 1, '1', 't', 'true'],
-                        true
+                /*
+                |--------------------------------------------------------------------------
+                | VERIFY PASSWORD
+                |--------------------------------------------------------------------------
+                */
+
+                $passwordVerified = false;
+
+                if (
+                    $user &&
+                    isset($user['password_hash']) &&
+                    is_string($user['password_hash'])
+                ) {
+                    $passwordVerified = password_verify(
+                        $password,
+                        $user['password_hash']
+                    );
+                }
+
+                /*
+                |--------------------------------------------------------------------------
+                | TEMPORARY LOGIN DIAGNOSTICS
+                |--------------------------------------------------------------------------
+                */
+
+                if (!$user || !$isActive || !$passwordVerified) {
+
+                    try {
+
+                        $connectionInfo = $pdo->query("
+                            SELECT
+                                current_database() AS db_name,
+                                current_user AS db_user,
+                                inet_server_addr()::text AS server_address,
+                                inet_server_port() AS server_port
+                        ")->fetch(PDO::FETCH_ASSOC);
+
+                    } catch (PDOException $diagnosticError) {
+
+                        $connectionInfo = [
+                            'diagnostic_query' => 'failed'
+                        ];
+                    }
+
+                    error_log(
+                        'CLINICQ LOGIN DEBUG: ' .
+                        json_encode([
+                            'database' => $connectionInfo['db_name'] ?? null,
+                            'database_user' => $connectionInfo['db_user'] ?? null,
+                            'server_address' => $connectionInfo['server_address'] ?? null,
+                            'server_port' => $connectionInfo['server_port'] ?? null,
+                            'user_found' => (bool) $user,
+                            'username_returned' => $user['username'] ?? null,
+                            'is_active_raw' => $activeValue,
+                            'is_active_type' => gettype($activeValue),
+                            'is_active_accepted' => $isActive,
+                            'password_verified' => $passwordVerified
+                        ], JSON_UNESCAPED_SLASHES)
                     );
                 }
 
@@ -94,14 +154,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 |--------------------------------------------------------------------------
                 */
 
-                if (
-                    $user &&
-                    $isActive &&
-                    password_verify(
-                        $password,
-                        $user['password_hash']
-                    )
-                ) {
+                if ($user && $isActive && $passwordVerified) {
 
                     $destination = clinicq_role_destination(
                         $user['role_name']
@@ -144,7 +197,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
                         /*
                         |--------------------------------------------------------------------------
-                        | UPDATE LAST LOGIN THROUGH DATABASE FUNCTION
+                        | UPDATE LAST LOGIN
                         |--------------------------------------------------------------------------
                         */
 
@@ -170,7 +223,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
                         /*
                         |--------------------------------------------------------------------------
-                        | RECORD LOGIN ACTIVITY THROUGH DATABASE FUNCTION
+                        | RECORD LOGIN ACTIVITY
                         |--------------------------------------------------------------------------
                         */
 

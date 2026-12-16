@@ -29,6 +29,12 @@ $stats = [
 $patients = [];
 $recentAssessments = [];
 
+$patientSearch = '';
+
+if (isset($_GET['patient_search']) && is_scalar($_GET['patient_search'])) {
+    $patientSearch = trim((string) $_GET['patient_search']);
+}
+
 /*
 |--------------------------------------------------------------------------
 | FORM VALUE HELPER
@@ -142,9 +148,6 @@ $calculateAge = static function (?string $birthDate): ?int {
 |--------------------------------------------------------------------------
 | SAVE TRIAGE ASSESSMENT
 |--------------------------------------------------------------------------
-| The INSERT and audit logging are handled by:
-| public.fn_create_triage_assessment()
-|--------------------------------------------------------------------------
 */
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
@@ -206,12 +209,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             500
         );
 
-        /*
-        |--------------------------------------------------------------------------
-        | REQUIRED FIELD VALIDATION
-        |--------------------------------------------------------------------------
-        */
-
         if (!$patientId || $patientId < 1) {
             $errors[] = 'Please select a registered patient.';
         }
@@ -247,12 +244,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $errors[] = 'Triage notes must not exceed 5,000 characters.';
         }
 
-        /*
-        |--------------------------------------------------------------------------
-        | SAVE THROUGH POSTGRESQL FUNCTION
-        |--------------------------------------------------------------------------
-        */
-
         if (!$errors) {
 
             try {
@@ -279,25 +270,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     ':patient_id' => (int) $patientId,
                     ':assessed_by' => (int) $user['user_id'],
                     ':chief_complaint' => $chiefComplaint,
-                    ':symptoms' => $symptoms !== ''
-                        ? $symptoms
-                        : null,
+                    ':symptoms' => $symptoms !== '' ? $symptoms : null,
                     ':temperature' => $temperature,
-                    ':blood_pressure' => $bloodPressure !== ''
-                        ? $bloodPressure
-                        : null,
-                    ':heart_rate' => $heartRate !== null
-                        ? (int) $heartRate
-                        : null,
-                    ':respiratory_rate' => $respiratoryRate !== null
-                        ? (int) $respiratoryRate
-                        : null,
+                    ':blood_pressure' => $bloodPressure !== '' ? $bloodPressure : null,
+                    ':heart_rate' => $heartRate !== null ? (int) $heartRate : null,
+                    ':respiratory_rate' => $respiratoryRate !== null ? (int) $respiratoryRate : null,
                     ':oxygen_saturation' => $oxygenSaturation,
                     ':weight' => $weight,
                     ':priority_level' => $priorityLevel,
-                    ':triage_notes' => $triageNotes !== ''
-                        ? $triageNotes
-                        : null,
+                    ':triage_notes' => $triageNotes !== '' ? $triageNotes : null,
                     ':ip_address' => $_SERVER['REMOTE_ADDR'] ?? null
                 ]);
 
@@ -336,32 +317,127 @@ if (isset($_GET['saved']) && $_GET['saved'] === '1') {
 
 /*
 |--------------------------------------------------------------------------
-| REGISTERED PATIENTS
+| REGISTERED PATIENTS - MEMORY-SAFE SEARCH
 |--------------------------------------------------------------------------
-| TODO: Replace with a PostgreSQL getter function.
+| Never fetch all 250,000 patients into PHP memory.
+| Search requires at least two characters.
+| A maximum of 50 matching patients is returned.
 |--------------------------------------------------------------------------
 */
 
-$patientsStatement = $pdo->query("
-    SELECT
-        patient_id,
-        patient_code,
-        first_name,
-        middle_name,
-        last_name,
-        birth_date,
-        sex
-    FROM patients
-    ORDER BY last_name ASC, first_name ASC
-");
+$selectedPatientId = filter_var(
+    $_POST['patient_id'] ?? '',
+    FILTER_VALIDATE_INT
+);
 
-$patients = $patientsStatement->fetchAll(PDO::FETCH_ASSOC);
+$searchTerm = $patientSearch;
+
+if (
+    $searchTerm === ''
+    && $selectedPatientId
+    && $selectedPatientId > 0
+) {
+    // Preserve the selected patient after a validation error.
+    $selectedStatement = $pdo->prepare("
+        SELECT
+            patient_id,
+            patient_code,
+            first_name,
+            middle_name,
+            last_name,
+            birth_date,
+            sex
+        FROM patients
+        WHERE patient_id = :patient_id
+        LIMIT 1
+    ");
+
+    $selectedStatement->execute([
+        ':patient_id' => (int) $selectedPatientId
+    ]);
+
+    $selectedPatient = $selectedStatement->fetch(PDO::FETCH_ASSOC);
+
+    if ($selectedPatient) {
+        $patients[] = $selectedPatient;
+    }
+
+} elseif (strlen($searchTerm) >= 2) {
+
+    $patientsStatement = $pdo->prepare("
+        SELECT
+            patient_id,
+            patient_code,
+            first_name,
+            middle_name,
+            last_name,
+            birth_date,
+            sex
+        FROM patients
+        WHERE
+            patient_code ILIKE :code_search
+            OR first_name ILIKE :first_search
+            OR middle_name ILIKE :middle_search
+            OR last_name ILIKE :last_search
+        ORDER BY last_name ASC, first_name ASC
+        LIMIT 50
+    ");
+
+    $likeTerm = '%' . $searchTerm . '%';
+
+    $patientsStatement->execute([
+        ':code_search' => $likeTerm,
+        ':first_search' => $likeTerm,
+        ':middle_search' => $likeTerm,
+        ':last_search' => $likeTerm
+    ]);
+
+    $patients = $patientsStatement->fetchAll(PDO::FETCH_ASSOC);
+
+    // If validation failed, make sure the selected patient remains available.
+    if ($selectedPatientId && $selectedPatientId > 0) {
+
+        $foundSelectedPatient = false;
+
+        foreach ($patients as $patient) {
+            if ((int) $patient['patient_id'] === (int) $selectedPatientId) {
+                $foundSelectedPatient = true;
+                break;
+            }
+        }
+
+        if (!$foundSelectedPatient) {
+
+            $selectedStatement = $pdo->prepare("
+                SELECT
+                    patient_id,
+                    patient_code,
+                    first_name,
+                    middle_name,
+                    last_name,
+                    birth_date,
+                    sex
+                FROM patients
+                WHERE patient_id = :patient_id
+                LIMIT 1
+            ");
+
+            $selectedStatement->execute([
+                ':patient_id' => (int) $selectedPatientId
+            ]);
+
+            $selectedPatient = $selectedStatement->fetch(PDO::FETCH_ASSOC);
+
+            if ($selectedPatient) {
+                array_unshift($patients, $selectedPatient);
+            }
+        }
+    }
+}
 
 /*
 |--------------------------------------------------------------------------
 | TODAY'S TRIAGE STATISTICS
-|--------------------------------------------------------------------------
-| TODO: Replace with a PostgreSQL getter function.
 |--------------------------------------------------------------------------
 */
 
@@ -386,7 +462,8 @@ $statsStatement = $pdo->query("
         ) AS non_urgent
 
     FROM triage_assessments
-    WHERE assessed_at::date = CURRENT_DATE
+    WHERE assessed_at >= CURRENT_DATE
+      AND assessed_at < CURRENT_DATE + INTERVAL '1 day'
 ");
 
 $stats = array_merge(
@@ -397,8 +474,6 @@ $stats = array_merge(
 /*
 |--------------------------------------------------------------------------
 | RECENT ASSESSMENTS
-|--------------------------------------------------------------------------
-| TODO: Replace with a PostgreSQL getter function.
 |--------------------------------------------------------------------------
 */
 
@@ -574,8 +649,6 @@ $recentAssessments = $recentStatement->fetchAll(PDO::FETCH_ASSOC);
             padding: 10px 14px;
         }
 
-        /* ACCESSIBILITY CONTROLS */
-
         .accessibility-bar {
             display: flex;
             align-items: center;
@@ -645,8 +718,6 @@ $recentAssessments = $recentStatement->fetchAll(PDO::FETCH_ASSOC);
             border: 0;
         }
 
-        /* STATISTICS */
-
         .stat-card {
             height: 100%;
             padding: 19px;
@@ -702,8 +773,6 @@ $recentAssessments = $recentStatement->fetchAll(PDO::FETCH_ASSOC);
             background: #eaf5ee;
             color: #326c45;
         }
-
-        /* CONTENT CARDS */
 
         .content-card {
             padding: 25px;
@@ -804,8 +873,6 @@ $recentAssessments = $recentStatement->fetchAll(PDO::FETCH_ASSOC);
             color: #52677b !important;
         }
 
-        /* PRIORITY OPTIONS */
-
         .priority-option {
             display: flex;
             align-items: center;
@@ -898,8 +965,6 @@ $recentAssessments = $recentStatement->fetchAll(PDO::FETCH_ASSOC);
             margin-top: 1px;
         }
 
-        /* BUTTONS */
-
         .btn-clinicq,
         .btn-outline-clinicq {
             display: inline-flex;
@@ -943,8 +1008,6 @@ $recentAssessments = $recentStatement->fetchAll(PDO::FETCH_ASSOC);
             background: #f4f7fa;
             border-color: #c3d1de;
         }
-
-        /* TABLE */
 
         .table-responsive {
             width: 100%;
@@ -1036,8 +1099,6 @@ $recentAssessments = $recentStatement->fetchAll(PDO::FETCH_ASSOC);
             padding-left: 21px;
         }
 
-        /* HIGH CONTRAST MODE */
-
         body.cq-high-contrast {
             color: #111;
             background: #fff;
@@ -1085,8 +1146,6 @@ $recentAssessments = $recentStatement->fetchAll(PDO::FETCH_ASSOC);
             border: 2px solid #333;
         }
 
-        /* LARGER TEXT MODE */
-
         body.cq-large-text {
             font-size: 18px;
         }
@@ -1114,8 +1173,6 @@ $recentAssessments = $recentStatement->fetchAll(PDO::FETCH_ASSOC);
         body.cq-large-text textarea.form-control {
             min-height: 125px;
         }
-
-        /* RESPONSIVE */
 
         @media (max-width: 1100px) {
             .app-layout {
@@ -1453,7 +1510,47 @@ $recentAssessments = $recentStatement->fetchAll(PDO::FETCH_ASSOC);
                 Fields marked with <span class="text-danger">*</span> are required.
             </div>
 
-            <form method="POST" action="triage.php">
+            <!-- PATIENT SEARCH -->
+
+            <form method="GET" action="triage.php" class="mb-4">
+
+                <label for="patient_search" class="form-label">
+                    Search Registered Patient
+                </label>
+
+                <div class="input-group">
+                    <input
+                        type="search"
+                        name="patient_search"
+                        id="patient_search"
+                        class="form-control"
+                        placeholder="Enter patient code or name..."
+                        value="<?= e($patientSearch) ?>"
+                        minlength="2"
+                    >
+
+                    <button type="submit" class="btn-clinicq">
+                        <i class="bi bi-search"></i>
+                        Search
+                    </button>
+
+                    <a href="triage.php" class="btn-outline-clinicq">
+                        Clear
+                    </a>
+                </div>
+
+                <div class="form-hint">
+                    Enter at least two characters. Search results are limited to 50 patients.
+                </div>
+
+            </form>
+
+            <!-- TRIAGE FORM -->
+
+            <form
+                method="POST"
+                action="triage.php<?= $patientSearch !== '' ? '?patient_search=' . urlencode($patientSearch) : '' ?>"
+            >
 
                 <input
                     type="hidden"
@@ -1514,14 +1611,30 @@ $recentAssessments = $recentStatement->fetchAll(PDO::FETCH_ASSOC);
 
                         </select>
 
-                        <?php if (!$patients): ?>
+                        <?php if ($patientSearch === ''): ?>
+
                             <div class="form-hint">
-                                No registered patients found. Register a patient first.
+                                Search for a patient above using their patient code or name.
                             </div>
+
+                        <?php elseif (strlen($patientSearch) < 2): ?>
+
+                            <div class="form-hint">
+                                Enter at least two characters to search.
+                            </div>
+
+                        <?php elseif (!$patients): ?>
+
+                            <div class="form-hint">
+                                No matching patients found. Check the patient code or name.
+                            </div>
+
                         <?php else: ?>
+
                             <div class="form-hint">
-                                Select the correct patient using their patient code and full name.
+                                Showing up to 50 matching patients. Select the correct patient.
                             </div>
+
                         <?php endif; ?>
 
                     </div>
